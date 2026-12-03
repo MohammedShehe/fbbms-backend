@@ -2,7 +2,7 @@ const router = require('express').Router();
 const { q, one, tx } = require('../config/db');
 const { can, has } = require('../middleware/auth');
 const { bad, conflict, notFound, wrap, clip, int, isDate, eatDate, addDays } = require('../lib/util');
-const { createSale, voidSale, PAYMENTS } = require('../lib/sales');
+const { createSale, voidSale, editSale, PAYMENTS } = require('../lib/sales');
 const { audit } = require('../lib/audit');
 const rt = require('../lib/realtime');
 const tzu = require('../lib/tz');
@@ -52,7 +52,7 @@ router.get('/sales', wrap(async (req, res) => {
   const sum = await one(`SELECT COUNT(*) AS count, COALESCE(SUM(s.status='completed'),0) AS completed, COALESCE(SUM(s.status='voided'),0) AS voided,
       COALESCE(SUM(IF(s.status='completed',s.total,0)),0) AS revenue, COALESCE(SUM(IF(s.status='completed',s.discount,0)),0) AS discounts,
       COALESCE(SUM(IF(s.status='completed',s.profit,0)),0) AS profit, COALESCE(SUM(IF(s.status='voided',s.total,0)),0) AS voided_value FROM sales s WHERE ${where}`, a);
-  const rows = await q(`SELECT s.id,s.receipt_no,s.source,s.customer_name,s.customer_phone,s.payment_method,s.subtotal,s.discount,s.total,s.profit,s.status,s.paid_status,s.amount_paid,s.refunded_total,s.customer_id,s.void_reason,s.sold_at,s.sale_date,s.sold_by,u.name AS seller,
+  const rows = await q(`SELECT s.id,s.receipt_no,s.source,s.sale_type,s.customer_name,s.customer_phone,s.payment_method,s.subtotal,s.discount,s.total,s.profit,s.status,s.paid_status,s.amount_paid,s.refunded_total,s.customer_id,s.void_reason,s.sold_at,s.sale_date,s.sold_by,u.name AS seller,
       (SELECT COALESCE(SUM(qty),0) FROM sale_items i WHERE i.sale_id=s.id) AS units,
       (SELECT GROUP_CONCAT(i.name SEPARATOR ', ') FROM sale_items i WHERE i.sale_id=s.id) AS item_names
       FROM sales s JOIN users u ON u.id=s.sold_by WHERE ${where} ORDER BY ${order} LIMIT ? OFFSET ?`, [...a, limit, (page - 1) * limit]);
@@ -68,8 +68,23 @@ router.get('/sales/:id', wrap(async (req, res) => {
   s.payments = await q('SELECT method,amount,reference,created_at FROM sale_payments WHERE sale_id=? ORDER BY id', [s.id]);
   s.refunds = await q('SELECT refund_no,type,amount,cash_out,reason,created_at FROM refunds WHERE sale_id=? ORDER BY id', [s.id]);
   s.balance_due = Math.max(0, Math.round((s.total - s.refunded_total - s.amount_paid) * 100) / 100);
+  const L = require('../lib/customers').loyalty(req.biz); s.manual_discount = Math.max(0, Math.round((s.discount - (s.points_redeemed || 0) * L.value) * 100) / 100);
+  s.editable = s.status === 'completed' && (!s.sale_type || s.sale_type === 'retail') && !s.order_id && !(Number(s.refunded_total) > 0);
   if (!has(req, 'products.see_cost')) { delete s.cost_total; delete s.profit; s.items.forEach(i => delete i.unit_cost); }
   res.json(s);
+}));
+
+// Correct a completed sale (items, prices, customer, payments, date, notes). Same receipt number, fully audited.
+router.put('/sales/:id', can('sales.edit'), wrap(async (req, res) => {
+  const id = int(req.params.id); const isSuper = req.member.role === 'super_admin';
+  const own = await one('SELECT sold_by FROM sales WHERE id=? AND business_id=?', [id, req.biz.id]); if (!own) throw notFound('Sale not found');
+  if (!seesAll(req) && own.sold_by !== req.user.id) throw require('../lib/util').forbidden();
+  const reason = clip(req.body.reason, 255); if (reason.length < 3) throw bad('Say briefly what was wrong (reason for the correction)');
+  const result = await tx(conn => editSale(conn, { biz: req.biz, saleId: id, userId: req.user.id, perms: req.member.permissions, isSuper, body: req.body }));
+  await audit(req, { action: 'sale.edit', entity: 'sale', entity_id: id, details: { receipt: result.receipt_no, reason, before: result.before, after: { total: result.total, discount: result.discount, paid: result.amount_paid, status: result.paid_status } } });
+  if (!isSuper) await notify(req.biz, { type: 'sale.edit', severity: 'info', audience: 'super', title: `Sale ${result.receipt_no} corrected (${result.before.total} → ${result.total})`, body: `${req.user.name}: ${reason}`, dedupe: `edit:${id}:${Date.now()}` });
+  rt.broadcast(req.biz.id, 'sale.voided', { id, receipt_no: result.receipt_no, total: result.total, by: req.user.name, edited: true }); rt.broadcast(req.biz.id, 'product.changed', {});
+  delete result.lowStock; delete result.priceOverrides; delete result.before; res.json(result);
 }));
 
 router.post('/sales/:id/void', can('sales.void'), wrap(async (req, res) => {

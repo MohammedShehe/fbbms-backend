@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS customers (
   source VARCHAR(20) NOT NULL DEFAULT 'admin',   -- admin | pos | website | api
   status ENUM('active','archived') NOT NULL DEFAULT 'active',
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE KEY uq_cust_phone (business_id, phone),
+  KEY idx_cust_phone (business_id, phone),
   KEY idx_cust (business_id, status),
   CONSTRAINT fk_cust_biz FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;

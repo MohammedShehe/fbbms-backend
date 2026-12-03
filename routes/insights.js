@@ -106,11 +106,18 @@ const { can } = require('../middleware/auth');
 const { clip, money: mny, notFound } = require('../lib/util');
 const { audit } = require('../lib/audit');
 const rt = require('../lib/realtime');
+/** Validates the optional vehicle an expense belongs to (car-rental businesses). */
+async function vehicleOf(req, raw) {
+  const id = int(raw); if (!id) return null;
+  const v = await one('SELECT id FROM vehicles WHERE id=? AND business_id=?', [id, req.biz.id]); if (!v) throw bad('Choose a vehicle from the list');
+  return v.id;
+}
 
 router.get('/expenses', can('expenses.manage'), wrap(async (req, res) => {
   const today = tzu.today(req.biz); const from = isDate(req.query.from) ? req.query.from : startOfMonth(today); const to = isDate(req.query.to) ? req.query.to : today;
-  const rows = await q(`SELECT e.*, u.name AS user_name FROM expenses e JOIN users u ON u.id=e.created_by WHERE e.business_id=? AND e.expense_date BETWEEN ? AND ? ${req.query.q ? 'AND (e.description LIKE ? OR e.category LIKE ?)' : ''} ORDER BY e.expense_date DESC, e.id DESC LIMIT 500`,
-    [req.biz.id, from, to, ...(req.query.q ? [`%${clip(req.query.q, 50)}%`, `%${clip(req.query.q, 50)}%`] : [])]);
+  const vid = int(req.query.vehicle_id);
+  const rows = await q(`SELECT e.*, u.name AS user_name, v.make AS v_make, v.model AS v_model, v.plate AS v_plate FROM expenses e JOIN users u ON u.id=e.created_by LEFT JOIN vehicles v ON v.id=e.vehicle_id WHERE e.business_id=? AND e.expense_date BETWEEN ? AND ? ${vid ? 'AND e.vehicle_id=?' : ''} ${req.query.q ? 'AND (e.description LIKE ? OR e.category LIKE ? OR v.plate LIKE ?)' : ''} ORDER BY e.expense_date DESC, e.id DESC LIMIT 500`,
+    [req.biz.id, from, to, ...(vid ? [vid] : []), ...(req.query.q ? [`%${clip(req.query.q, 50)}%`, `%${clip(req.query.q, 50)}%`, `%${clip(req.query.q, 50)}%`] : [])]);
   res.json({ rows, from, to, total: round2(rows.filter(r => !r.voided && r.status === 'approved').reduce((s, r) => s + r.amount, 0)), pending: rows.filter(r => !r.voided && r.status === 'pending').length });
 }));
 router.post('/expenses', can('expenses.manage'), wrap(async (req, res) => {
@@ -119,11 +126,29 @@ router.post('/expenses', can('expenses.manage'), wrap(async (req, res) => {
   const date = isDate(req.body.expense_date) ? req.body.expense_date : tzu.today(req.biz);
   if (date > tzu.today(req.biz)) throw bad('Date cannot be in the future');
   const limit = Number(req.biz.settings.expense_approval_limit) || 0; const needsApproval = limit > 0 && amount > limit && req.member.role !== 'super_admin';
-  const r = await q('INSERT INTO expenses (business_id,expense_date,category,description,amount,created_by,status,from_till) VALUES (?,?,?,?,?,?,?,?)', [req.biz.id, date, category, clip(req.body.description, 255) || null, amount, req.user.id, needsApproval ? 'pending' : 'approved', req.body.from_till ? 1 : 0]);
-  await audit(req, { action: needsApproval ? 'expense.request' : 'expense.create', entity: 'expense', entity_id: r.insertId, details: { category, amount } });
+  const vehicleId = await vehicleOf(req, req.body.vehicle_id);
+  const r = await q('INSERT INTO expenses (business_id,expense_date,category,description,amount,created_by,status,from_till,vehicle_id) VALUES (?,?,?,?,?,?,?,?,?)', [req.biz.id, date, category, clip(req.body.description, 255) || null, amount, req.user.id, needsApproval ? 'pending' : 'approved', req.body.from_till ? 1 : 0, vehicleId]);
+  await audit(req, { action: needsApproval ? 'expense.request' : 'expense.create', entity: 'expense', entity_id: r.insertId, details: { category, amount, vehicle_id: vehicleId } });
   if (needsApproval) await require('../lib/notify').notify(req.biz, { type: 'expense.approval', severity: 'warn', audience: 'super', title: `Expense needs approval: ${amount}`, body: `${req.user.name}: ${category}${req.body.description ? ' - ' + clip(req.body.description, 80) : ''}`, dedupe: `exp:${r.insertId}` });
   rt.broadcast(req.biz.id, 'expense.new', { amount, category, by: req.user.name, pending: needsApproval });
   res.json({ id: r.insertId, status: needsApproval ? 'pending' : 'approved' });
+}));
+// Correct an expense that was entered wrongly (amount, date, category, note, or the vehicle it belongs to). Every change is audited.
+router.put('/expenses/:id', can('expenses.manage'), wrap(async (req, res) => {
+  const e = await one('SELECT * FROM expenses WHERE id=? AND business_id=?', [int(req.params.id), req.biz.id]); if (!e) throw notFound('Expense not found');
+  if (e.voided) throw require('../lib/util').conflict('A voided expense cannot be edited');
+  const b = req.body; const amount = b.amount !== undefined ? mny(b.amount, 0) : Number(e.amount); if (!(amount > 0)) throw bad('Enter the amount');
+  const category = b.category !== undefined ? clip(b.category, 80) : e.category; if (!category) throw bad('Choose a category');
+  const date = b.expense_date !== undefined ? (isDate(b.expense_date) ? b.expense_date : null) : String(e.expense_date).slice(0, 10); if (!date) throw bad('Enter a valid date'); if (date > tzu.today(req.biz)) throw bad('Date cannot be in the future');
+  const vehicleId = b.vehicle_id !== undefined ? await vehicleOf(req, b.vehicle_id) : e.vehicle_id;
+  const limit = Number(req.biz.settings.expense_approval_limit) || 0; const needsApproval = limit > 0 && amount > Number(e.amount) && amount > limit && req.member.role !== 'super_admin';
+  const status = needsApproval ? 'pending' : e.status;
+  await q('UPDATE expenses SET amount=?, category=?, expense_date=?, description=?, vehicle_id=?, status=? WHERE id=? AND business_id=?', [amount, category, date, b.description !== undefined ? clip(b.description, 255) || null : e.description, vehicleId, status, e.id, req.biz.id]);
+  await q('UPDATE vehicle_maintenance SET cost=?, service_date=? WHERE expense_id=? AND business_id=?', [amount, date, e.id, req.biz.id]).catch(() => {}); // keep servicing records in step (no-op for other expenses)
+  await audit(req, { action: 'expense.update', entity: 'expense', entity_id: e.id, details: { category, amount, date, vehicle_id: vehicleId, was: { category: e.category, amount: e.amount, date: String(e.expense_date).slice(0, 10), vehicle_id: e.vehicle_id } } });
+  if (needsApproval) await require('../lib/notify').notify(req.biz, { type: 'expense.approval', severity: 'warn', audience: 'super', title: `Expense edit needs approval: ${amount}`, body: `${req.user.name}: ${category}`, dedupe: `expe:${e.id}:${amount}` });
+  rt.broadcast(req.biz.id, 'expense.new', { amount, category, by: req.user.name, edited: true });
+  res.json({ ok: true, status });
 }));
 router.post('/expenses/:id/decide', can('expenses.manage'), wrap(async (req, res) => {
   if (req.member.role !== 'super_admin') throw require('../lib/util').forbidden('Super Admin only');

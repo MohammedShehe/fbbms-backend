@@ -77,7 +77,7 @@ function readCustomer(b, partial) {
   const birthday = b.birthday ? (isDate(b.birthday) ? b.birthday : (() => { throw bad('Birthday must be a valid date'); })()) : null;
   return { name, phone: phone || null, email: email || null, birthday, address: clip(b.address, 255) || null, notes: clip(b.notes, 500) || null, marketing_ok: b.marketing_ok === false || b.marketing_ok === 0 ? 0 : 1 };
 }
-const dup = e => { if (e.code === 'ER_DUP_ENTRY') throw bad('A customer with that phone number already exists'); throw e; };
+const dup = e => { throw e; }; // phone numbers may be shared by several customers (and may be empty), so there is no duplicate-number error any more
 
 router.post('/customers', mod, can('customers.manage'), wrap(async (req, res) => {
   const d = readCustomer(req.body);
