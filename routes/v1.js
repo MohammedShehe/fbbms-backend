@@ -11,7 +11,7 @@ const customers = require('../lib/customers');
 const { tx } = require('../config/db');
 
 const SCOPES = {
-  'store:read': 'Read the store profile, contact details and categories',
+  'store:read': 'Read the store profile, contact details, categories and live announcements',
   'products:read': 'Read published products and availability',
   'orders:create': 'Place customer orders',
   'orders:track': 'Look up an order status with order number + phone',
@@ -60,6 +60,12 @@ const PUBLIC_KEYS = ['phone', 'whatsapp', 'email', 'address', 'location', 'insta
 router.get('/store', need('store:read'), wrap(async (req, res) => {
   const b = req.biz; const s = {}; PUBLIC_KEYS.forEach(k => { if (b.settings[k] !== undefined && b.settings[k] !== '') s[k] = b.settings[k]; });
   ok(res, { name: b.name, short_name: b.short_name, slug: b.slug, tagline: b.tagline, currency: b.currency, timezone: b.settings.timezone || 'Africa/Dar_es_Salaam', theme: { primary: b.theme.primary, accent: b.theme.accent, logo_url: b.theme.logo_url || null }, settings: s });
+}));
+router.get('/announcements', need('store:read'), wrap(async (req, res) => {
+  // Live notices and offers (same content as the website pop-ups). Handy for apps and other websites that draw their own.
+  if (!modules.enabled(req.biz, 'announcements')) return ok(res, []);
+  const rows = await q("SELECT * FROM announcements WHERE business_id=? AND status='active' AND (starts_at IS NULL OR starts_at<=UTC_TIMESTAMP()) AND (ends_at IS NULL OR ends_at>UTC_TIMESTAMP()) ORDER BY priority DESC, id DESC LIMIT 20", [req.biz.id]);
+  ok(res, rows.map(r => ({ id: r.id, type: r.kind, title: r.title, title_sw: r.title_sw, body: r.body, body_sw: r.body_sw, badge: r.badge, promo_code: r.promo_code, image_url: r.image_url, button: r.cta_type === 'none' ? null : { type: r.cta_type, label: r.cta_label, label_sw: r.cta_label_sw, url: r.cta_url }, starts_at: r.starts_at, ends_at: r.ends_at })));
 }));
 router.get('/categories', need('store:read'), wrap(async (req, res) => {
   ok(res, await q(`SELECT c.id,c.name,COUNT(p.id) AS product_count FROM categories c JOIN products p ON p.category_id=c.id AND p.is_published=1 AND p.status='active' WHERE c.business_id=? GROUP BY c.id,c.name ORDER BY c.sort_order,c.name`, [req.biz.id]));

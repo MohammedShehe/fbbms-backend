@@ -9,6 +9,8 @@ app.disable('x-powered-by');
 
 const allowed = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
 app.use('/api/v1', require('./routes/v1')); // public API: own CORS rules (per-key allowed origins)
+// Embeddable announcements widget: any business website can load it with one <script> tag (see docs/ANNOUNCEMENTS.md).
+app.get('/embed/fbbms-announce.js', (req, res) => res.set({ 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=3600', 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin' }).sendFile(require('path').join(__dirname, 'embed', 'fbbms-announce.js')));
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' }, contentSecurityPolicy: false }));
 app.use(cors({
   origin: (origin, cb) => (!origin || !allowed.length || allowed.includes(origin)) ? cb(null, true) : cb(new Error('Origin not allowed')),
@@ -30,6 +32,10 @@ require('./lib/billing').config().then(c => require('./lib/billing-schema').ensu
 require('./lib/vertical-schema').ensure((s, p) => dbq(s, p), (s, p) => dbq(s, p))
   .then(() => console.log('Barber / Car rental tables ready'))
   .catch(e => console.error('Could not prepare barber/rental tables (run `npm run migrate`):', e.message));
+// Self-heal: website announcements table is created automatically (idempotent).
+require('./lib/announcement-schema').ensure((s, p) => dbq(s, p))
+  .then(() => console.log('Announcements table ready'))
+  .catch(e => console.error('Could not prepare announcements table (run `npm run migrate`):', e.message));
 app.get('/api/health', (req, res) => res.json({ ok: true, time: new Date().toISOString() }));
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/developer', require('./routes/developer'));

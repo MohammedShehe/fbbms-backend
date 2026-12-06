@@ -315,3 +315,9 @@ Because deliveries can be retried, handle each `event.id` **at most once**.
 ## 7. Legacy endpoint
 
 `/api/public/{slug}/…` (used by the original ZanLux website) keeps working unchanged and needs no key. New integrations should use `/api/v1`, which adds keys, scopes, rate limits, idempotency and webhooks.
+
+---
+
+## Announcements (v1) — scope `store:read`
+`GET /announcements` returns the notices and offers that are live right now (the same ones shown as pop-ups on the website):
+`id, type, title, title_sw, body, body_sw, badge, promo_code, image_url, button{type,label,label_sw,url}, starts_at, ends_at`.

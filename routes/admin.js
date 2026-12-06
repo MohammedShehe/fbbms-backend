@@ -12,7 +12,7 @@ const modules = require('../lib/modules');
 const logo = require('../lib/logo');
 
 // Barber / car-rental permissions are only offered when that module is switched on for the business.
-const PERM_MODULE = { 'Barber shop': 'barber', 'Car rental': 'rentals' };
+const PERM_MODULE = { 'Barber shop': 'barber', 'Car rental': 'rentals', 'Website': 'announcements' };
 router.get('/permissions', (req, res) => res.json({ permissions: PERMISSIONS.filter(p => !PERM_MODULE[p.group] || modules.enabled(req.biz, PERM_MODULE[p.group])), defaults: DEFAULT_SUB }));
 
 router.get('/business', wrap(async (req, res) => {

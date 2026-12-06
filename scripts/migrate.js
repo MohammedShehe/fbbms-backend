@@ -47,6 +47,9 @@ async function migrate(conn) {
   // ---- barber shop + car rental tables ----
   await require('../lib/vertical-schema').ensure((s, p) => conn.query(s, p), async (s, p) => (await conn.query(s, p))[0]);
 
+  // ---- website announcements & offers ----
+  await require('../lib/announcement-schema').ensure((s, p) => conn.query(s, p));
+
   // ---- one-time back-fill so old sales behave like new ones ----
   if (addedPaid) await conn.query("UPDATE sales SET amount_paid=total WHERE status='completed'");
   await conn.query(`INSERT INTO sale_payments (business_id,sale_id,customer_id,method,amount,created_by,created_at)

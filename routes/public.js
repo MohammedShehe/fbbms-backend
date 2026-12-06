@@ -72,4 +72,33 @@ router.get('/:slug/orders/track', rateLimit({ windowMs: 10 * 60 * 1000, max: 30,
   res.json({ order_no: o.order_no, status: o.status, total: o.items_total, created_at: o.created_at, delivery_method: o.delivery_method, items });
 }));
 
+// ---------- announcements & offers (pop-ups on the customer website) ----------
+const A = require('../lib/announcements'); const modules = require('../lib/modules');
+const eventLimiter = rateLimit({ windowMs: 10 * 60 * 1000, max: 240, standardHeaders: true, legacyHeaders: false, message: { message: 'Too many requests' } });
+const annItem = r => ({ id: r.id, rev: r.rev, kind: r.kind, layout: r.layout, display: r.display_style, title: r.title, title_sw: r.title_sw || null, body: r.body || null, body_sw: r.body_sw || null, badge: r.badge || null, badge_sw: r.badge_sw || null, code: r.promo_code || null, image_url: r.image_url || null, cta: { type: r.cta_type, label: r.cta_label || null, label_sw: r.cta_label_sw || null, url: r.cta_url || null, message: r.cta_message || null }, countdown: !!r.show_countdown, starts_at: r.starts_at ? new Date(r.starts_at).toISOString() : null, ends_at: r.ends_at ? new Date(r.ends_at).toISOString() : null, frequency: r.frequency, delay: r.delay_seconds, lang: r.default_lang });
+
+/** Live announcements for this business, plus what the widget needs to look like the business (colours, name, contact). */
+async function liveAnnouncements(biz) {
+  let rows = [];
+  if (modules.enabled(biz, 'announcements')) {
+    try { await require('../lib/billing').assertPublicOpen(biz); } catch (_) { return { items: [], rows: [] }; } // a locked shop shows no promotions
+    rows = await q("SELECT * FROM announcements WHERE business_id=? AND status='active' AND (starts_at IS NULL OR starts_at<=UTC_TIMESTAMP()) AND (ends_at IS NULL OR ends_at>UTC_TIMESTAMP()) ORDER BY priority DESC, id DESC LIMIT 12", [biz.id]);
+  }
+  return { rows, items: rows.map(annItem) };
+}
+const annBusiness = b => ({ name: b.name, short_name: b.short_name, slug: b.slug, logo_url: b.theme.logo_url || null, primary: b.theme.primary || null, accent: b.theme.accent || null, whatsapp: b.settings.whatsapp || null, phone: b.settings.phone || null, timezone: require('../lib/tz').bizTz(b) });
+
+router.get('/:slug/announcements', wrap(async (req, res) => {
+  const { items } = await liveAnnouncements(req.biz);
+  res.set('Cache-Control', 'public, max-age=20');
+  res.json({ business: annBusiness(req.biz), items, server_time: new Date().toISOString() });
+}));
+
+// The widget reports when a notice was shown or its button was pressed (simple counters for the admin).
+router.post('/:slug/announcements/:id/event', eventLimiter, wrap(async (req, res) => {
+  const type = req.body && req.body.type === 'click' ? 'clicks' : req.body && req.body.type === 'view' ? 'views' : null; if (!type) throw bad('Unknown event');
+  await q(`UPDATE announcements SET ${type}=${type}+1 WHERE id=? AND business_id=? AND status='active'`, [int(req.params.id), req.biz.id]);
+  res.json({ ok: true });
+}));
+
 module.exports = router;
