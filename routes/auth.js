@@ -141,7 +141,9 @@ router.get('/login-history', authenticate, wrap(async (req, res) => {
 router.get('/theme', wrap(async (req, res) => {
   const r = await one("SELECT v FROM platform_settings WHERE k='theme'");
   const dl = (await platform.platform()).default_language;
-  res.json({ ...safeJSON(r && r.v, { name: 'FBBMS', primary: '#d4af55', accent: '#f1d98a', mode: 'dark' }), default_language: LANGS.includes(dl) ? dl : 'en' });
+  const se = await require('../lib/season').get();
+  res.set('Cache-Control', 'no-cache');
+  res.json({ ...safeJSON(r && r.v, { name: 'FBBMS', primary: '#d4af55', accent: '#f1d98a', mode: 'dark' }), default_language: LANGS.includes(dl) ? dl : 'en', season: se.app });
 }));
 
 module.exports = router;

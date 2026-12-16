@@ -26,7 +26,7 @@ router.get('/:slug/info', wrap(async (req, res) => {
   const cats = await q(`SELECT c.id,c.name,COUNT(p.id) AS count FROM categories c JOIN products p ON p.category_id=c.id AND p.is_published=1 AND p.status='active' WHERE c.business_id=? GROUP BY c.id,c.name ORDER BY c.sort_order,c.name`, [b.id]);
   const stats = await one("SELECT COUNT(*) AS products FROM products WHERE business_id=? AND is_published=1 AND status='active'", [b.id]);
   res.set('Cache-Control', 'public, max-age=30');
-  res.json({ name: b.name, short_name: b.short_name, slug: b.slug, tagline: b.tagline, currency: b.currency, theme: { primary: b.theme.primary, accent: b.theme.accent, logo_url: b.theme.logo_url || null }, settings: s, categories: cats, product_count: stats.products });
+  res.json({ season: require('../lib/season').effectiveSite(b, await require('../lib/season').get()), name: b.name, short_name: b.short_name, slug: b.slug, tagline: b.tagline, currency: b.currency, theme: { primary: b.theme.primary, accent: b.theme.accent, logo_url: b.theme.logo_url || null }, settings: s, categories: cats, product_count: stats.products });
 }));
 
 const avail = p => !p.track_stock ? 'in_stock' : p.stock_qty <= 0 ? 'out' : p.stock_qty <= p.low_stock_at ? 'low' : 'in_stock';
@@ -99,6 +99,14 @@ router.post('/:slug/announcements/:id/event', eventLimiter, wrap(async (req, res
   const type = req.body && req.body.type === 'click' ? 'clicks' : req.body && req.body.type === 'view' ? 'views' : null; if (!type) throw bad('Unknown event');
   await q(`UPDATE announcements SET ${type}=${type}+1 WHERE id=? AND business_id=? AND status='active'`, [int(req.params.id), req.biz.id]);
   res.json({ ok: true });
+}));
+
+// ---------- seasonal theme of the website (Normal / Winter / Christmas & New Year) ----------
+// The website widget polls this, so a change made in FBBMS shows up within about a minute without anyone reloading.
+router.get('/:slug/season', wrap(async (req, res) => {
+  const S = require('../lib/season'); const ps = await S.get(); const b = req.biz;
+  res.set('Cache-Control', 'public, max-age=15');
+  res.json({ season: S.effectiveSite(b, ps), name: b.short_name || b.name, brand: { primary: b.theme.primary || null, accent: b.theme.accent || null }, language: b.settings.language || null, timezone: require('../lib/tz').bizTz(b), server_time: new Date().toISOString() });
 }));
 
 module.exports = router;

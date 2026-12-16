@@ -11,6 +11,8 @@ const allowed = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()
 app.use('/api/v1', require('./routes/v1')); // public API: own CORS rules (per-key allowed origins)
 // Embeddable announcements widget: any business website can load it with one <script> tag (see docs/ANNOUNCEMENTS.md).
 app.get('/embed/fbbms-announce.js', (req, res) => res.set({ 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=3600', 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin' }).sendFile(require('path').join(__dirname, 'embed', 'fbbms-announce.js')));
+// Embeddable seasonal-theme widget (snow, lights, Santa...): one <script> tag on any business website (see docs/SEASONS.md).
+app.get('/embed/fbbms-season.js', (req, res) => res.set({ 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=900', 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin' }).sendFile(require('path').join(__dirname, 'embed', 'fbbms-season.js')));
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' }, contentSecurityPolicy: false }));
 app.use(cors({
   origin: (origin, cb) => (!origin || !allowed.length || allowed.includes(origin)) ? cb(null, true) : cb(new Error('Origin not allowed')),
@@ -41,6 +43,7 @@ app.use('/api/auth', require('./routes/auth'));
 app.use('/api/developer', require('./routes/developer'));
 app.use('/api/developer', require('./routes/developer2'));
 app.use('/api/developer', require('./routes/developerBilling'));
+app.use('/api/developer', require('./routes/developerSeason'));
 app.use('/api/group', require('./routes/group'));
 app.use('/api/public', require('./routes/public'));
 app.use('/api/b', require('./routes/business'));
