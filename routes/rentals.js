@@ -31,6 +31,9 @@ const timeOf = (v, dflt) => { if (v === undefined || v === null || v === '') ret
 const ms = (d, t) => Date.parse(`${d}T${t}Z`);
 const calcDays = (pd, pt, rd, rtm) => Math.max(1, Math.ceil((ms(rd, rtm) - ms(pd, pt)) / 86400000 - 1e-9));
 const ts = (d, t) => `${d} ${t}`;
+// A half-day rental is one booking of at most this many hours; it is charged the vehicle's half-day price once and counts as 0.5 day in statistics.
+const HALF_DAY_MAX_HOURS = 12;
+const rateTypeOf = v => (v === 'half' ? 'half' : 'day');
 
 /** First booking that overlaps [start,end) for the vehicle, or null. Back-to-back bookings (return = next pickup) are allowed. */
 async function findConflict(run, bizId, vehicleId, start, end, exclude, today) {
@@ -86,7 +89,7 @@ async function syncSale(conn, biz, userId, bk, method = 'cash') {
   const L = await ledger(conn, bk.id); const total = round2(Math.max(0, Number(bk.charge) - L.ded));
   const status = total === 0 || L.paid >= total - 0.009 ? 'paid' : L.paid > 0 ? 'partial' : 'unpaid';
   const [[veh]] = await conn.query('SELECT make,model,plate FROM vehicles WHERE id=?', [bk.vehicle_id]);
-  const label = `${veh.make} ${veh.model} (${veh.plate}) · ${bk.days} day${bk.days === 1 ? '' : 's'} · ${bk.pickup_date} → ${bk.return_date}`.slice(0, 160);
+  const label = `${veh.make} ${veh.model} (${veh.plate}) · ${bk.rate_type === 'half' ? 'half day' : `${bk.days} day${bk.days === 1 ? '' : 's'}`} · ${bk.pickup_date} → ${bk.return_date}`.slice(0, 160);
   let saleId = bk.sale_id; const [[cust]] = await conn.query('SELECT id,name,phone FROM customers WHERE id=?', [bk.customer_id]);
   if (!saleId) {
     await conn.query('UPDATE businesses SET next_receipt = LAST_INSERT_ID(next_receipt + 1) WHERE id=?', [biz.id]); const [[{ seq }]] = await conn.query('SELECT LAST_INSERT_ID() AS seq');
@@ -107,7 +110,7 @@ const lockBooking = async (conn, req, id) => { const [[b]] = await conn.query('S
 
 // =============================================================== vehicles
 const vehSelect = `SELECT v.*,
-  (SELECT JSON_OBJECT('id',b.id,'booking_no',b.booking_no,'customer',b.customer_name,'return_date',b.return_date,'return_time',b.return_time) FROM rental_bookings b WHERE b.vehicle_id=v.id AND b.status='ongoing' ORDER BY b.pickup_date LIMIT 1) AS current_booking,
+  (SELECT JSON_OBJECT('id',b.id,'booking_no',b.booking_no,'customer',b.customer_name,'return_date',b.return_date,'return_time',b.return_time,'rate_type',b.rate_type) FROM rental_bookings b WHERE b.vehicle_id=v.id AND b.status='ongoing' ORDER BY b.pickup_date LIMIT 1) AS current_booking,
   (SELECT JSON_OBJECT('id',b.id,'booking_no',b.booking_no,'customer',b.customer_name,'pickup_date',b.pickup_date,'pickup_time',b.pickup_time) FROM rental_bookings b WHERE b.vehicle_id=v.id AND b.status IN ('confirmed','pending') AND b.pickup_date>=? ORDER BY b.pickup_date, b.pickup_time LIMIT 1) AS next_booking
   FROM vehicles v`;
 const parseJ = r => { ['current_booking', 'next_booking'].forEach(k => { if (typeof r[k] === 'string') { try { r[k] = JSON.parse(r[k]); } catch { r[k] = null; } } }); return r; };
@@ -130,13 +133,16 @@ const vehBody = (b, cur = {}) => {
   const year = b.year !== undefined && b.year !== '' ? int(b.year, 0) : (b.year === '' ? null : cur.year || null); if (year && (year < 1980 || year > new Date().getUTCFullYear() + 1)) throw bad('Enter a valid year');
   const plate = clip(b.plate !== undefined ? b.plate : cur.plate, 20).toUpperCase().replace(/\s+/g, ' '); if (plate.length < 2) throw bad('Enter the plate number');
   const rate = b.daily_rate !== undefined ? money(b.daily_rate, NaN) : Number(cur.daily_rate || 0); if (!(rate >= 0) || rate > 100000000) throw bad('Enter a valid daily price');
+  const half = b.half_day_rate !== undefined ? (b.half_day_rate === '' || b.half_day_rate === null ? null : money(b.half_day_rate, NaN)) : (cur.half_day_rate === undefined || cur.half_day_rate === null ? null : Number(cur.half_day_rate));
+  if (half !== null && (!(half >= 0) || half > 100000000)) throw bad('Enter a valid half-day price');
+  if (half !== null && half > 0 && rate > 0 && half > rate) throw bad('The half-day price cannot be higher than the full-day price');
   const status = ['available', 'rented', 'maintenance'].includes(b.status) ? b.status : (cur.status || 'available');
   const date = (k) => b[k] !== undefined ? (b[k] === '' || b[k] === null ? null : (isDate(b[k]) ? b[k] : (() => { throw bad('Enter dates as YYYY-MM-DD'); })())) : (cur[k] || null);
   const num = (k) => b[k] !== undefined ? (b[k] === '' || b[k] === null ? null : Math.max(0, int(b[k], 0))) : (cur[k] ?? null);
   let leaseFee = b.lease_fee !== undefined ? (b.lease_fee === '' || b.lease_fee === null ? 0 : money(b.lease_fee, NaN)) : Number(cur.lease_fee || 0); if (!(leaseFee >= 0) || leaseFee > 100000000) throw bad('Enter a valid monthly leasing fee');
   let leaseDay = b.lease_day !== undefined ? (b.lease_day === '' || b.lease_day === null ? null : int(b.lease_day, 0)) : (cur.lease_day || null); if (leaseDay !== null && !lease.validDay(leaseDay)) throw bad('The leasing date must be a day of the month between 1 and 31');
   const leaseSince = b.lease_since !== undefined ? (b.lease_since === '' || b.lease_since === null ? null : (isDate(b.lease_since) ? b.lease_since : (() => { throw bad('Enter the leasing start date as YYYY-MM-DD'); })())) : (cur.lease_since || null);
-  return { lease_fee: leaseFee, lease_day: leaseDay, lease_since: leaseSince, make, model, year, plate, color: b.color !== undefined ? clip(b.color, 30) || null : (cur.color || null), transmission: b.transmission !== undefined ? clip(b.transmission, 20) || null : (cur.transmission || null), seats: b.seats !== undefined ? (b.seats === '' ? null : Math.min(60, Math.max(1, int(b.seats, 5)))) : (cur.seats || null), rate, status, mileage: num('mileage'), insurance_expiry: date('insurance_expiry'), road_tax_expiry: date('road_tax_expiry'), next_service_date: date('next_service_date'), next_service_mileage: num('next_service_mileage'), notes: b.notes !== undefined ? clip(b.notes, 255) || null : (cur.notes || null) };
+  return { lease_fee: leaseFee, lease_day: leaseDay, lease_since: leaseSince, make, model, year, plate, color: b.color !== undefined ? clip(b.color, 30) || null : (cur.color || null), transmission: b.transmission !== undefined ? clip(b.transmission, 20) || null : (cur.transmission || null), seats: b.seats !== undefined ? (b.seats === '' ? null : Math.min(60, Math.max(1, int(b.seats, 5)))) : (cur.seats || null), rate, half_rate: half > 0 ? half : null, status, mileage: num('mileage'), insurance_expiry: date('insurance_expiry'), road_tax_expiry: date('road_tax_expiry'), next_service_date: date('next_service_date'), next_service_mileage: num('next_service_mileage'), notes: b.notes !== undefined ? clip(b.notes, 255) || null : (cur.notes || null) };
 };
 async function statusGuard(conn, vid, status) {
   if (status === 'available' || status === 'maintenance') { const [[o]] = await conn.query("SELECT booking_no, customer_name FROM rental_bookings WHERE vehicle_id=? AND status='ongoing' LIMIT 1", [vid]); if (o) throw conflict(`This vehicle is out with ${o.customer_name} (${o.booking_no}). Complete that rental first.`); }
@@ -144,8 +150,8 @@ async function statusGuard(conn, vid, status) {
 router.post('/rentals/vehicles', can('vehicles.manage'), wrap(async (req, res) => {
   const d = vehBody(req.body); if (d.status === 'rented') d.status = 'available';
   try {
-    const r = await q('INSERT INTO vehicles (business_id,make,model,year,plate,color,transmission,seats,daily_rate,status,mileage,insurance_expiry,road_tax_expiry,next_service_date,next_service_mileage,notes,lease_fee,lease_day,lease_since) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-      [req.biz.id, d.make, d.model, d.year, d.plate, d.color, d.transmission, d.seats, d.rate, d.status, d.mileage, d.insurance_expiry, d.road_tax_expiry, d.next_service_date, d.next_service_mileage, d.notes, d.lease_fee, d.lease_day, d.lease_since]);
+    const r = await q('INSERT INTO vehicles (business_id,make,model,year,plate,color,transmission,seats,daily_rate,status,mileage,insurance_expiry,road_tax_expiry,next_service_date,next_service_mileage,notes,lease_fee,lease_day,lease_since,half_day_rate) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      [req.biz.id, d.make, d.model, d.year, d.plate, d.color, d.transmission, d.seats, d.rate, d.status, d.mileage, d.insurance_expiry, d.road_tax_expiry, d.next_service_date, d.next_service_mileage, d.notes, d.lease_fee, d.lease_day, d.lease_since, d.half_rate]);
     await audit(req, { action: 'vehicle.create', entity: 'vehicle', entity_id: r.insertId, details: { vehicle: `${d.make} ${d.model}`, plate: d.plate, daily_rate: d.rate } }); vchanged(req); res.json({ id: r.insertId });
   } catch (e) { if (e.code === 'ER_DUP_ENTRY') throw conflict('A vehicle with that plate number already exists'); throw e; }
 }));
@@ -156,9 +162,9 @@ router.put('/rentals/vehicles/:id', can('vehicles.manage'), wrap(async (req, res
     await tx(async conn => {
       if (d.status !== v.status) await statusGuard(conn, v.id, d.status);
       if (d.status === 'maintenance' && v.status !== 'maintenance') { const [[nx]] = await conn.query("SELECT booking_no,pickup_date FROM rental_bookings WHERE vehicle_id=? AND status IN ('confirmed','pending') AND pickup_date<=DATE_ADD(?, INTERVAL 7 DAY) AND return_date>=? LIMIT 1", [v.id, tzu.today(req.biz), tzu.today(req.biz)]); if (nx && req.body.force !== true) throw conflict(`${nx.booking_no} is booked from ${nx.pickup_date}. Move or cancel it first, or confirm to continue.`, { needs_force: true }); }
-      await conn.query('UPDATE vehicles SET make=?,model=?,year=?,plate=?,color=?,transmission=?,seats=?,daily_rate=?,status=?,mileage=?,insurance_expiry=?,road_tax_expiry=?,next_service_date=?,next_service_mileage=?,notes=?,lease_fee=?,lease_day=?,lease_since=? WHERE id=?',
-        [d.make, d.model, d.year, d.plate, d.color, d.transmission, d.seats, d.rate, d.status, d.mileage, d.insurance_expiry, d.road_tax_expiry, d.next_service_date, d.next_service_mileage, d.notes, d.lease_fee, d.lease_day, d.lease_since, v.id]);
-      await audit(req, { action: 'vehicle.update', entity: 'vehicle', entity_id: v.id, details: { plate: d.plate, status: d.status, daily_rate: d.rate, lease_fee: d.lease_fee, lease_day: d.lease_day, was: { status: v.status, daily_rate: v.daily_rate, lease_fee: v.lease_fee, lease_day: v.lease_day } }, conn });
+      await conn.query('UPDATE vehicles SET make=?,model=?,year=?,plate=?,color=?,transmission=?,seats=?,daily_rate=?,status=?,mileage=?,insurance_expiry=?,road_tax_expiry=?,next_service_date=?,next_service_mileage=?,notes=?,lease_fee=?,lease_day=?,lease_since=?,half_day_rate=? WHERE id=?',
+        [d.make, d.model, d.year, d.plate, d.color, d.transmission, d.seats, d.rate, d.status, d.mileage, d.insurance_expiry, d.road_tax_expiry, d.next_service_date, d.next_service_mileage, d.notes, d.lease_fee, d.lease_day, d.lease_since, d.half_rate, v.id]);
+      await audit(req, { action: 'vehicle.update', entity: 'vehicle', entity_id: v.id, details: { plate: d.plate, status: d.status, daily_rate: d.rate, half_day_rate: d.half_rate, lease_fee: d.lease_fee, lease_day: d.lease_day, was: { status: v.status, daily_rate: v.daily_rate, half_day_rate: v.half_day_rate, lease_fee: v.lease_fee, lease_day: v.lease_day } }, conn });
     });
   } catch (e) { if (e.code === 'ER_DUP_ENTRY') throw conflict('A vehicle with that plate number already exists'); throw e; }
   vchanged(req, { id: v.id }); res.json({ ok: true });
@@ -203,10 +209,11 @@ router.get('/rentals/history', moneyOnly, wrap(async (req, res) => {
 router.get('/rentals/availability', view, wrap(async (req, res) => {
   const today = tzu.today(req.biz); const pd = req.query.pickup_date, rd = req.query.return_date; if (!isDate(pd) || !isDate(rd)) throw bad('Choose pickup and return dates');
   const pt = timeOf(req.query.pickup_time, '10:00:00'), rtm = timeOf(req.query.return_time, '10:00:00'); if (ms(rd, rtm) <= ms(pd, pt)) throw bad('The return must be after the pickup');
-  const vs = await q('SELECT id,make,model,plate,year,daily_rate,status,image_url FROM vehicles WHERE business_id=? AND archived=0 ORDER BY make,model,plate', [req.biz.id]);
+  const type = rateTypeOf(req.query.rate_type); if (type === 'half' && (ms(rd, rtm) - ms(pd, pt)) / 3600000 > HALF_DAY_MAX_HOURS) throw bad(`A half-day rental can be at most ${HALF_DAY_MAX_HOURS} hours. Choose a shorter time or switch to full day.`);
+  const vs = await q('SELECT id,make,model,plate,year,daily_rate,half_day_rate,status,image_url FROM vehicles WHERE business_id=? AND archived=0 ORDER BY make,model,plate', [req.biz.id]);
   const out = [];
   for (const v of vs) { const c = await findConflict(q, req.biz.id, v.id, ts(pd, pt), ts(rd, rtm), int(req.query.exclude), today); out.push({ ...v, available: !c && v.status !== 'maintenance', reason: v.status === 'maintenance' ? 'Under maintenance' : c ? `Booked (${c.booking_no}, ${c.pickup_date} → ${c.return_date})` : null }); }
-  res.json({ days: calcDays(pd, pt, rd, rtm), vehicles: out });
+  res.json({ days: type === 'half' ? 1 : calcDays(pd, pt, rd, rtm), rate_type: type, vehicles: out });
 }));
 
 // =============================================================== bookings
@@ -248,7 +255,9 @@ const bookingDates = (b, cur = {}) => {
   const pt = timeOf(b.pickup_time !== undefined ? b.pickup_time : cur.pickup_time, '10:00:00'), rtm = timeOf(b.return_time !== undefined ? b.return_time : cur.return_time, '10:00:00');
   if (ms(rd, rtm) <= ms(pd, pt)) throw bad('The return must be after the pickup');
   if ((ms(rd, rtm) - ms(pd, pt)) / 86400000 > 366) throw bad('A rental cannot be longer than 366 days');
-  return { pd, pt, rd, rtm, days: calcDays(pd, pt, rd, rtm) };
+  const type = rateTypeOf(b.rate_type !== undefined ? b.rate_type : cur.rate_type);
+  if (type === 'half' && (ms(rd, rtm) - ms(pd, pt)) / 3600000 > HALF_DAY_MAX_HOURS) throw bad(`A half-day rental can be at most ${HALF_DAY_MAX_HOURS} hours. Choose a shorter time or switch to full day.`);
+  return { pd, pt, rd, rtm, type, days: type === 'half' ? 1 : calcDays(pd, pt, rd, rtm) };
 };
 
 router.post('/rentals/bookings', can('bookings.manage'), wrap(async (req, res) => {
@@ -265,18 +274,19 @@ router.post('/rentals/bookings', can('bookings.manage'), wrap(async (req, res) =
     if (veh.status === 'maintenance') throw conflict('This vehicle is under maintenance. Set it to Available first.');
     const c = await findConflict(runOn(conn), req.biz.id, veh.id, ts(D.pd, D.pt), ts(D.rd, D.rtm), 0, today); if (c) throw conflict(conflictMsg(c), { booking_id: c.id });
     const cust = await ensureCustomer(conn, req.biz, { id: req.body.customer_id, name: req.body.customer_name, phone: req.body.customer_phone });
-    const rate = req.body.daily_rate !== undefined && req.body.daily_rate !== '' ? money(req.body.daily_rate, NaN) : Number(veh.daily_rate); if (!(rate >= 0)) throw bad('Enter a valid daily price');
+    const half = D.type === 'half';
+    const rate = req.body.daily_rate !== undefined && req.body.daily_rate !== '' ? money(req.body.daily_rate, NaN) : Number(half ? veh.half_day_rate || 0 : veh.daily_rate); if (!(rate >= 0)) throw bad(half ? 'Enter a valid half-day price' : 'Enter a valid daily price');
     const charge = req.body.charge !== undefined && req.body.charge !== '' ? money(req.body.charge, NaN) : round2(rate * D.days); if (!(charge >= 0)) throw bad('Enter a valid rental charge');
-    if (!(charge > 0)) throw bad('Set a daily price for this vehicle (or enter the rental charge) before booking');
+    if (!(charge > 0)) throw bad(half ? 'Set a half-day price for this vehicle (or enter the rental charge) before booking a half day' : 'Set a daily price for this vehicle (or enter the rental charge) before booking');
     await conn.query('UPDATE businesses SET next_booking = LAST_INSERT_ID(next_booking + 1) WHERE id=?', [req.biz.id]); const [[{ seq }]] = await conn.query('SELECT LAST_INSERT_ID() AS seq');
     const no = `${req.biz.code}-B${String(seq).padStart(5, '0')}`;
-    const [r] = await conn.query('INSERT INTO rental_bookings (business_id,booking_no,vehicle_id,customer_id,customer_name,customer_phone,pickup_date,pickup_time,return_date,return_time,days,daily_rate,charge,status,channel,notes,created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-      [req.biz.id, no, veh.id, cust.id, cust.name, cust.phone, D.pd, D.pt, D.rd, D.rtm, D.days, rate, charge, status, channel, clip(req.body.notes, 500) || null, req.user.id]);
+    const [r] = await conn.query('INSERT INTO rental_bookings (business_id,booking_no,vehicle_id,customer_id,customer_name,customer_phone,pickup_date,pickup_time,return_date,return_time,days,rate_type,daily_rate,charge,status,channel,notes,created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      [req.biz.id, no, veh.id, cust.id, cust.name, cust.phone, D.pd, D.pt, D.rd, D.rtm, D.days, D.type, rate, charge, status, channel, clip(req.body.notes, 500) || null, req.user.id]);
     const [[bk]] = await conn.query('SELECT * FROM rental_bookings WHERE id=?', [r.insertId]);
     let sale = null; if (status === 'confirmed') sale = await syncSale(conn, req.biz, req.user.id, bk);
     if (first) await addEntry(conn, req, bk, { type: 'payment', amount: first.amount, method: first.method, reference: first.reference, note: 'Booking payment' });
     await audit(req, { action: 'booking.create', entity: 'booking', entity_id: r.insertId, details: { booking: no, vehicle: veh.plate, customer: cust.name, from: D.pd, to: D.rd, charge, status }, conn });
-    return { id: r.insertId, booking_no: no, charge, days: D.days, sale_id: sale ? sale.saleId : null };
+    return { id: r.insertId, booking_no: no, charge, days: D.days, rate_type: D.type, sale_id: sale ? sale.saleId : null };
   });
   bchanged(req, { id: out.id }); if (out.sale_id) rt.broadcast(req.biz.id, 'sale.new', { id: out.sale_id, receipt_no: out.booking_no, total: out.charge, by: req.user.name, by_id: req.user.id }); res.json(out);
 }));
@@ -299,14 +309,15 @@ router.put('/rentals/bookings/:id', can('bookings.manage'), wrap(async (req, res
     const cust = (req.body.customer_name !== undefined || req.body.customer_phone !== undefined || req.body.customer_id !== undefined)
       ? await ensureCustomer(conn, req.biz, { id: req.body.customer_id !== undefined ? req.body.customer_id : bk.customer_id, name: req.body.customer_name !== undefined ? req.body.customer_name : bk.customer_name, phone: req.body.customer_phone !== undefined ? req.body.customer_phone : bk.customer_phone })
       : { id: bk.customer_id, name: bk.customer_name, phone: bk.customer_phone };
-    const rate = req.body.daily_rate !== undefined && req.body.daily_rate !== '' ? money(req.body.daily_rate, NaN) : (changedVeh && req.body.daily_rate === undefined ? Number(veh.daily_rate) : Number(bk.daily_rate)); if (!(rate >= 0)) throw bad('Enter a valid daily price');
-    const rental = D.days !== bk.days || rate !== Number(bk.daily_rate);
+    const typeChanged = D.type !== rateTypeOf(bk.rate_type);
+    const rate = req.body.daily_rate !== undefined && req.body.daily_rate !== '' ? money(req.body.daily_rate, NaN) : ((changedVeh || typeChanged) && req.body.daily_rate === undefined ? Number(D.type === 'half' ? veh.half_day_rate || 0 : veh.daily_rate) : Number(bk.daily_rate)); if (!(rate >= 0)) throw bad('Enter a valid price');
+    const rental = D.days !== bk.days || rate !== Number(bk.daily_rate) || typeChanged;
     const charge = req.body.charge !== undefined && req.body.charge !== '' ? money(req.body.charge, NaN) : (rental ? round2(rate * D.days) : Number(bk.charge)); if (!(charge > 0)) throw bad('Enter a valid rental charge');
     const L = await ledger(conn, bk.id); if (bk.sale_id && charge - L.ded < L.paid - 0.009) throw conflict(`The customer has already paid ${L.paid}. Refund the difference first, then lower the charge.`);
     let actual = bk.actual_return_date;
     if (completed && req.body.actual_return_date !== undefined) { if (req.body.actual_return_date === '' || req.body.actual_return_date === null) actual = D.rd; else if (!isDate(req.body.actual_return_date)) throw bad('Enter the actual return date as YYYY-MM-DD'); else actual = req.body.actual_return_date; if (actual < D.pd) throw bad('The actual return cannot be before the pickup'); }
-    await conn.query('UPDATE rental_bookings SET vehicle_id=?, customer_id=?, customer_name=?, customer_phone=?, pickup_date=?, pickup_time=?, return_date=?, return_time=?, days=?, daily_rate=?, charge=?, channel=?, notes=?, actual_return_date=? WHERE id=?',
-      [veh.id, cust.id, cust.name, cust.phone || null, D.pd, D.pt, D.rd, D.rtm, D.days, rate, charge, ['whatsapp', 'phone', 'walkin', 'manual'].includes(req.body.channel) ? req.body.channel : bk.channel, req.body.notes !== undefined ? clip(req.body.notes, 500) || null : bk.notes, actual, bk.id]);
+    await conn.query('UPDATE rental_bookings SET vehicle_id=?, customer_id=?, customer_name=?, customer_phone=?, pickup_date=?, pickup_time=?, return_date=?, return_time=?, days=?, rate_type=?, daily_rate=?, charge=?, channel=?, notes=?, actual_return_date=? WHERE id=?',
+      [veh.id, cust.id, cust.name, cust.phone || null, D.pd, D.pt, D.rd, D.rtm, D.days, D.type, rate, charge, ['whatsapp', 'phone', 'walkin', 'manual'].includes(req.body.channel) ? req.body.channel : bk.channel, req.body.notes !== undefined ? clip(req.body.notes, 500) || null : bk.notes, actual, bk.id]);
     if (changedVeh && ongoing) { // the car that physically left changed: free the old one, mark the new one as rented
       await conn.query("UPDATE vehicles SET status='available' WHERE id=? AND status='rented' AND NOT EXISTS (SELECT 1 FROM rental_bookings WHERE vehicle_id=? AND status='ongoing' AND id<>?)", [bk.vehicle_id, bk.vehicle_id, bk.id]);
       await conn.query("UPDATE vehicles SET status='rented' WHERE id=?", [veh.id]);
@@ -532,7 +543,7 @@ router.get('/rentals/reports', canAny('reports.view', 'rental.payments'), wrap(a
   const months = await q("SELECT DATE_FORMAT(sale_date,'%Y-%m') AS month, COUNT(*) AS bookings, COALESCE(SUM(total),0) AS revenue, COALESCE(SUM(amount_paid),0) AS collected FROM sales WHERE business_id=? AND sale_type='rental' AND status='completed' AND sale_date >= DATE_SUB(?, INTERVAL 11 MONTH) AND sale_date <= ? GROUP BY month ORDER BY month", [B, startOfMonth(today), today]);
   const spanDays = Math.round((new Date(to) - new Date(from)) / 86400000) + 1;
   const byVehicle = await q(`SELECT v.id, v.make, v.model, v.plate, v.lease_fee, v.lease_day,
-     COUNT(b.id) AS bookings, COALESCE(SUM(b.days),0) AS days_booked, COALESCE(SUM(b.charge-b.deduction),0) AS revenue,
+     COUNT(b.id) AS bookings, COALESCE(SUM(IF(b.rate_type='half',0.5,b.days)),0) AS days_booked, COALESCE(SUM(b.charge-b.deduction),0) AS revenue,
      COALESCE((SELECT SUM(e.amount) FROM expenses e WHERE e.vehicle_id=v.id AND e.voided=0 AND e.status='approved' AND e.expense_date BETWEEN ? AND ?),0) AS expenses,
      COALESCE((SELECT SUM(m.cost) FROM vehicle_maintenance m WHERE m.vehicle_id=v.id AND m.service_date BETWEEN ? AND ?),0) AS maintenance
      FROM vehicles v LEFT JOIN rental_bookings b ON b.vehicle_id=v.id AND b.status IN ('confirmed','ongoing','completed') AND b.pickup_date BETWEEN ? AND ? WHERE v.business_id=? GROUP BY v.id,v.make,v.model,v.plate,v.lease_fee,v.lease_day ORDER BY revenue DESC`, [from, to, from, to, from, to, B]);
