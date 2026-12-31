@@ -148,3 +148,11 @@ router.get('/theme', wrap(async (req, res) => {
 
 module.exports = router;
 module.exports.profileOf = profileOf;
+
+// Public: maintenance status for overlays (no auth). Poll every 30–60s.
+router.get('/maintenance', wrap(async (req, res) => {
+  const platform = require('../lib/platform');
+  const p = await platform.platform();
+  res.set('Cache-Control', 'no-store');
+  res.json(platform.statusPayload(p));
+}));

@@ -5,11 +5,20 @@ const { q, one, tx } = require('../config/db');
 const { bad, conflict, notFound, wrap, clip, int, round2, phoneOk, normPhone, emailOk, safeJSON } = require('../lib/util');
 const { audit } = require('../lib/audit');
 const rt = require('../lib/realtime');
+const platform = require('../lib/platform');
+const { HttpError } = require('../lib/util');
 
 const orderLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 12, standardHeaders: true, legacyHeaders: false, message: { message: 'Too many orders from this device. Please try again later or call us.' } });
 
 async function biz(req, res, next) {
   try {
+    const plat = await platform.platform();
+    if (platform.isActive(plat) && plat.stop_websites !== false) {
+      const e = new HttpError(503, plat.maintenance_message || 'This shop is temporarily unavailable for maintenance. Your data is safe.');
+      e.apiCode = 'MAINTENANCE';
+      e.extra = platform.statusPayload(plat);
+      throw e;
+    }
     const b = await one("SELECT * FROM businesses WHERE slug=? AND status='active'", [req.params.slug]);
     if (!b) throw notFound('Shop not found');
     b.settings = safeJSON(b.settings, {}); b.theme = safeJSON(b.theme, {});

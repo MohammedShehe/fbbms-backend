@@ -61,7 +61,16 @@ async function tenant(req, res, next) {
       if (biz.status !== 'active') throw forbidden('This business is currently suspended');
       req.member = { id: m.id, role: m.role, permissions: new Set(m.role === 'super_admin' ? ALL_KEYS : safeJSON(m.permissions, [])) };
     }
-    if (!req.user.is_developer) { const plat = await require('../lib/platform').platform(); if (plat.maintenance) throw new HttpError(503, plat.maintenance_message); }
+    if (!req.user.is_developer) {
+      const platLib = require('../lib/platform');
+      const plat = await platLib.platform();
+      if (platLib.isActive(plat) && plat.stop_admins !== false) {
+        const err = new HttpError(503, plat.maintenance_message || 'Platform is under maintenance. Your data is safe.');
+        err.apiCode = 'MAINTENANCE';
+        err.extra = platLib.statusPayload(plat);
+        throw err;
+      }
+    }
     biz.settings = safeJSON(biz.settings, {});
     biz.theme = safeJSON(biz.theme, {});
     req.biz = biz;

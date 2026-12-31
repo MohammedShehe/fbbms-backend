@@ -102,7 +102,39 @@ router.get('/system', wrap(async (req, res) => {
     services: { email: mailer.configured(), images: cl.configured(), payments: require('../lib/billing').configured(), ai: (await ai.config()).usable, jwt_secret_ok: !!process.env.JWT_SECRET && process.env.JWT_SECRET.length >= 24 }, scheduler: require('../lib/scheduler').status(), errors: { total_5xx: errors.stats.requests5xx, recent: errors.recent().slice(0, 25) }, platform: await platform.platform(), backup: { settings: await platform.backup(), files: backup.list().slice(0, 5) } });
 }));
 router.get('/platform', wrap(async (req, res) => res.json(await platform.platform())));
-router.put('/platform', wrap(async (req, res) => { const p = await platform.platform(); if (req.body.default_language !== undefined && !['en', 'sw'].includes(req.body.default_language)) throw bad('Choose English or Swahili'); const n = { ...p, maintenance: req.body.maintenance !== undefined ? !!req.body.maintenance : p.maintenance, maintenance_message: req.body.maintenance_message !== undefined ? clip(req.body.maintenance_message, 300) : p.maintenance_message, default_language: req.body.default_language !== undefined ? req.body.default_language : (p.default_language || 'en') }; await platform.set('platform', n); await audit(req, { business_id: null, action: 'platform.maintenance', details: n }); res.json(n); }));
+router.put('/platform', wrap(async (req, res) => {
+  const p = await platform.platform();
+  if (req.body.default_language !== undefined && !['en', 'sw'].includes(req.body.default_language)) throw bad('Choose English or Swahili');
+  const isoOrNull = (v) => {
+    if (v === undefined) return undefined;
+    if (v === null || v === '') return null;
+    const d = Date.parse(v);
+    if (Number.isNaN(d)) throw bad('Invalid date/time');
+    return new Date(d).toISOString();
+  };
+  const n = {
+    ...p,
+    maintenance: req.body.maintenance !== undefined ? !!req.body.maintenance : p.maintenance,
+    maintenance_message: req.body.maintenance_message !== undefined ? clip(req.body.maintenance_message, 500) : p.maintenance_message,
+    maintenance_title: req.body.maintenance_title !== undefined ? clip(req.body.maintenance_title, 120) : (p.maintenance_title || 'We will be right back'),
+    default_language: req.body.default_language !== undefined ? req.body.default_language : (p.default_language || 'en'),
+    schedule_start: isoOrNull(req.body.schedule_start) !== undefined ? isoOrNull(req.body.schedule_start) : (p.schedule_start || null),
+    schedule_end: isoOrNull(req.body.schedule_end) !== undefined ? isoOrNull(req.body.schedule_end) : (p.schedule_end || null),
+    estimated_end: isoOrNull(req.body.estimated_end) !== undefined ? isoOrNull(req.body.estimated_end) : (p.estimated_end || null),
+    stop_admins: req.body.stop_admins !== undefined ? !!req.body.stop_admins : (p.stop_admins !== false),
+    stop_websites: req.body.stop_websites !== undefined ? !!req.body.stop_websites : (p.stop_websites !== false),
+    soft_notice: req.body.soft_notice !== undefined ? !!req.body.soft_notice : !!p.soft_notice
+  };
+  // If neither stop target is selected and maintenance is on, treat as soft notice
+  if (n.maintenance && !n.stop_admins && !n.stop_websites) n.soft_notice = true;
+  await platform.set('platform', n);
+  await audit(req, { business_id: null, action: 'platform.maintenance', details: n });
+  res.json({ ...n, active: platform.isActive(n), status: platform.statusPayload(n) });
+}));
+router.get('/platform/status', wrap(async (req, res) => {
+  const p = await platform.platform();
+  res.json(platform.statusPayload(p));
+}));
 
 // ---------- backups ----------
 router.get('/backups', wrap(async (req, res) => res.json({ settings: await platform.backup(), files: backup.list() })));

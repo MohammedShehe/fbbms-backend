@@ -31,7 +31,7 @@ router.use(async (req, res, next) => {
   const t0 = Date.now(); let key = null;
   try {
     const pol = await platform.api(); const plat = await platform.platform();
-    if (plat.maintenance) throw err(503, 'maintenance', plat.maintenance_message);
+    if (platform.isActive(plat) && plat.stop_websites !== false) throw err(503, 'maintenance', plat.maintenance_message || 'Platform is under maintenance.');
     if (!pol.enabled) throw err(503, 'api_disabled', 'The public API is switched off.');
     const h = req.headers['authorization'] || ''; const raw = String(req.headers['x-api-key'] || (h.startsWith('Bearer ') ? h.slice(7) : '')).trim();
     if (!raw) throw err(401, 'missing_api_key', 'Send your API key in the X-API-Key header.');
